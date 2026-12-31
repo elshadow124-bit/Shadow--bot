@@ -632,9 +632,17 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 IMAGE_PREFIXES = (
-    "اعملي صورة", "اعمل صورة", "اعمليلي صورة", "ارسميلي", "ارسملي", "ارسمي", "ارسم",
-    "عايز صورة", "عايزة صورة", "ممكن صورة", "صورة", "صوره",
+    "اعملي صورة", "اعمل صورة", "اعمللي صورة", "اعمليلي صورة", "اعمليلي صوره",
+    "ارسميلي", "ارسملي", "ارسمي", "ارسم", "وريني صورة", "وريني صوره",
+    "عايز صورة", "عايزة صورة", "عاوز صورة", "ممكن صورة", "صورة", "صوره",
 )
+
+
+def _norm_ar(s: str) -> str:
+    """توحيد الحروف اللي علي بيكتبها بشكلين (صورة/صوره، أ/ا)."""
+    for a, b in (("ة", "ه"), ("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ى", "ي")):
+        s = s.replace(a, b)
+    return s
 VOICE_PREFIXES = (
     "قوليلي بصوت", "قولها بصوت", "قولي بصوت", "اقريلي بصوت", "اقريلي", "اقرالي",
     "نطقيلي", "بصوت",
@@ -644,12 +652,13 @@ VOICE_PREFIXES = (
 def route_media(text: str):
     """لو الطلب واضح إنه صورة أو صوت، نوجّهه على طول من غير أوامر."""
     low = text.strip()
+    norm = _norm_ar(low)
     for pref in IMAGE_PREFIXES:
-        if low.startswith(pref):
+        if norm.startswith(_norm_ar(pref)):
             rest = low[len(pref):].strip(" :،-\n")
             return ("image", rest or low)
     for pref in VOICE_PREFIXES:
-        if low.startswith(pref):
+        if norm.startswith(_norm_ar(pref)):
             rest = low[len(pref):].strip(" :،-\n")
             return ("voice", rest or low)
     return None
@@ -664,6 +673,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not is_owner(user.id):
         return  # أي حد غير المالك بيتجاهل بصمت
     if not text.startswith("/"):
+        pending = context.user_data.get("awaiting")
+        if pending:
+            context.user_data.pop("awaiting", None)
+            context.args = text.split()
+            if pending == "image":
+                await cmd_image(update, context)
+            else:
+                await cmd_voice(update, context)
+            return
         routed = route_media(text)
         if routed:
             kind, prompt = routed
@@ -768,18 +786,64 @@ def wav_wrap(pcm: bytes, rate: int = 24000, channels: int = 1, width: int = 2) -
 
 
 async def pollinations_image(client: httpx.AsyncClient, prompt: str) -> bytes:
-    """صور مجانية من غير أي مفتاح."""
+    """صور مجانية من غير مفتاح — الخدمة بتسمح صورة كل 45 ثانية، فبنستنى ونعيد المحاولة."""
+    import random
     from urllib.parse import quote
 
-    url = (
-        "https://image.pollinations.ai/prompt/"
-        + quote(prompt[:900])
-        + "?width=1024&height=1024&nologo=true"
-    )
-    response = await client.get(url, timeout=150.0)
-    if response.status_code != 200 or not response.content:
-        raise RuntimeError(f"HTTP {response.status_code}")
-    return response.content
+    last_err = "فشل"
+    for attempt in range(3):
+        url = (
+            "https://image.pollinations.ai/prompt/"
+            + quote(prompt[:900])
+            + f"?width=1024&height=1024&nologo=true&seed={random.randint(1, 999999)}"
+        )
+        response = await client.get(url, timeout=150.0)
+        if response.status_code == 200 and response.content:
+            return response.content
+        body = (response.text or "")[:400]
+        last_err = f"HTTP {response.status_code}"
+        if response.status_code == 402 and attempt < 2:
+            wait = 45
+            m = re.search(r"[Rr]etry after (\d+)", body)
+            if m:
+                wait = min(int(m.group(1)) + 4, 60)
+            log.info("حد الصور — هستنى %s ثانية", wait)
+            await asyncio.sleep(wait)
+            continue
+        if response.status_code >= 500 and attempt < 2:
+            await asyncio.sleep(6)
+            continue
+        break
+    raise RuntimeError(last_err)
+
+
+ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
+
+
+async def english_prompt(client: httpx.AsyncClient, prompt: str) -> str:
+    """خدمة الصور مش فاهمة عربي — بنترجم الوصف الأول."""
+    if not ARABIC_RE.search(prompt):
+        return prompt
+    try:
+        out = await plain_completion(
+            client,
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "Translate the user's Arabic image description into one short vivid "
+                        "English image prompt. Reply with the English prompt only, no quotes."
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+        )
+        out = (out or "").strip().strip('"').strip()
+        if out and not ARABIC_RE.search(out):
+            return out[:600]
+    except Exception as exc:
+        log.warning("ترجمة الوصف فشلت: %s", str(exc)[:120])
+    return prompt
 
 
 async def cmd_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -789,34 +853,33 @@ async def cmd_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     prompt = " ".join(context.args or []).strip()
     if not prompt:
-        await message.reply_text("اكتب وصف الصورة بعد الأمر. مثال:\n/image قطة بتشرب شاي في مقهى مصري")
+        context.user_data["awaiting"] = "image"
+        await message.reply_text("اكتب وصف الصورة في الرسالة اللي بعدها وأنا أعملهالك 🎨")
         return
-    if not GEMINI_API_KEY:
-        await message.reply_text(GEMINI_MISSING)
-        return
+    context.user_data.pop("awaiting", None)
     await message.chat.send_action(ChatAction.UPLOAD_PHOTO)
+    english = await english_prompt(context.bot_data["http"], prompt)
     try:
-        raw = await pollinations_image(context.bot_data["http"], prompt)
+        raw = await pollinations_image(context.bot_data["http"], english)
         await message.reply_photo(photo=io.BytesIO(raw))
         return
     except Exception as exc:
         log.error("فشل صور pollinations: %s", str(exc)[:160])
-    if not GEMINI_API_KEY:
-        await message.reply_text("الصورة مش راضية تطلع 🙈 جرب تاني.")
-        return
-    try:
-        data = await gemini_call(
-            context.bot_data["http"],
-            {"model": GEMINI_IMAGE_MODEL, "input": prompt, "response_format": {"type": "image"}},
-        )
-        b64 = first_media(data, "image")
-        if not b64:
-            await message.reply_text("مطلعتش بصورة 🙈 جرب وصف تاني.")
-            return
-        await message.reply_photo(photo=io.BytesIO(base64.b64decode(b64)))
-    except Exception as exc:
-        log.error("فشل توليد الصورة: %s", str(exc)[:200])
-        await message.reply_text(f"الصورة مش راضية تطلع 🙈\n{str(exc)[:200]}")
+    if GEMINI_API_KEY:
+        try:
+            data = await gemini_call(
+                context.bot_data["http"],
+                {"model": GEMINI_IMAGE_MODEL, "input": english, "response_format": {"type": "image"}},
+            )
+            b64 = first_media(data, "image")
+            if b64:
+                await message.reply_photo(photo=io.BytesIO(base64.b64decode(b64)))
+                return
+        except Exception as exc:
+            log.error("فشل توليد الصورة: %s", str(exc)[:200])
+    await message.reply_text(
+        "الصورة مش راضية تطلع دلوقتي 🙈 خدمة الصور مضغوطة — استنى دقيقة وجرب تاني."
+    )
 
 
 async def cmd_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
