@@ -856,10 +856,43 @@ async def gemini_translate(client: httpx.AsyncClient, prompt: str) -> str:
     return ""
 
 
+async def keyless_translate(client: httpx.AsyncClient, prompt: str) -> str:
+    """ترجمة من غير أي مفتاح ولا موديل — أسرع وأضمن حاجة."""
+    try:
+        response = await client.get(
+            "https://api.mymemory.translated.net/get",
+            params={"q": prompt, "langpair": "ar|en"},
+            timeout=30.0,
+        )
+        if response.status_code == 200:
+            out = ((response.json().get("responseData") or {}).get("translatedText") or "").strip()
+            if out and not ARABIC_RE.search(out) and "MYMEMORY WARNING" not in out.upper():
+                return out[:600]
+    except Exception as exc:
+        log.info("ترجمة MyMemory فشلت: %s", str(exc)[:100])
+    try:
+        response = await client.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={"client": "gtx", "sl": "ar", "tl": "en", "dt": "t", "q": prompt},
+            timeout=30.0,
+        )
+        if response.status_code == 200:
+            data = response.json()
+            out = "".join(part[0] for part in data[0] if part and part[0]).strip()
+            if out and not ARABIC_RE.search(out):
+                return out[:600]
+    except Exception as exc:
+        log.info("ترجمة جوجل فشلت: %s", str(exc)[:100])
+    return ""
+
+
 async def english_prompt(client: httpx.AsyncClient, prompt: str):
     """خدمة الصور مش فاهمة عربي — بنترجم الوصف الأول. بترجع None لو الترجمة فشلت."""
     if not ARABIC_RE.search(prompt):
         return prompt
+    out = await keyless_translate(client, prompt)
+    if out:
+        return out
     try:
         out = await plain_completion(
             client,
