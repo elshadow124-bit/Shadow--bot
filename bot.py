@@ -669,6 +669,32 @@ async def gemini_call(client: httpx.AsyncClient, payload: dict) -> dict:
     return response.json()
 
 
+def first_media(interaction: dict, kind: str) -> str:
+    """يستخرج أول بلوك (صوت/صورة) من خطوات الرد."""
+    for step in interaction.get("steps") or []:
+        if step.get("type") != "model_output":
+            continue
+        for block in step.get("content") or []:
+            if block.get("type") == kind and block.get("data"):
+                return block["data"]
+    return ""
+
+
+async def pollinations_image(client: httpx.AsyncClient, prompt: str) -> bytes:
+    """صور مجانية من غير أي مفتاح."""
+    from urllib.parse import quote
+
+    url = (
+        "https://image.pollinations.ai/prompt/"
+        + quote(prompt[:900])
+        + "?width=1024&height=1024&nologo=true"
+    )
+    response = await client.get(url, timeout=150.0)
+    if response.status_code != 200 or not response.content:
+        raise RuntimeError(f"HTTP {response.status_code}")
+    return response.content
+
+
 async def cmd_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     user = update.effective_user
@@ -683,11 +709,20 @@ async def cmd_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await message.chat.send_action(ChatAction.UPLOAD_PHOTO)
     try:
+        raw = await pollinations_image(context.bot_data["http"], prompt)
+        await message.reply_photo(photo=io.BytesIO(raw))
+        return
+    except Exception as exc:
+        log.error("فشل صور pollinations: %s", str(exc)[:160])
+    if not GEMINI_API_KEY:
+        await message.reply_text("الصورة مش راضية تطلع 🙈 جرب تاني.")
+        return
+    try:
         data = await gemini_call(
             context.bot_data["http"],
-            {"model": GEMINI_IMAGE_MODEL, "input": prompt},
+            {"model": GEMINI_IMAGE_MODEL, "input": prompt, "response_format": {"type": "image"}},
         )
-        b64 = ((data.get("output_image") or {}).get("data")) or ""
+        b64 = first_media(data, "image")
         if not b64:
             await message.reply_text("مطلعتش بصورة 🙈 جرب وصف تاني.")
             return
@@ -731,7 +766,7 @@ async def cmd_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "generation_config": {"speech_config": [{"voice": GEMINI_VOICE}]},
         }
         data = await gemini_call(context.bot_data["http"], payload)
-        b64 = ((data.get("output_audio") or {}).get("data")) or ""
+        b64 = first_media(data, "audio")
         if not b64:
             await message.reply_text("مطلعتش بصوت 🙈 جرب تاني.")
             return
