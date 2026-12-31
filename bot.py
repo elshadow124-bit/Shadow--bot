@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import logging
 import os
@@ -77,6 +79,14 @@ OPENROUTER_API_KEY = _env("OPENROUTER_API_KEY")
 
 OPENROUTER_URL = _env("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/") + "/chat/completions"
 OPENROUTER_MODEL = _env("OPENROUTER_MODEL", "google/gemma-4-31b-it:free")
+
+# ---- Gemini (صور + صوت) ----
+GEMINI_API_KEY = _env("GEMINI_API_KEY")
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+GEMINI_IMAGE_MODEL = _env("GEMINI_IMAGE_MODEL", "gemini-nano-banana-3")
+GEMINI_TTS_MODEL = _env("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
+GEMINI_VOICE = _env("GEMINI_VOICE", "Kore")
+
 OPENROUTER_FALLBACKS = [
     m.strip()
     for m in _env(
@@ -526,6 +536,8 @@ HELP_TEXT = (
     "• /reset — بمسح كل اللي فات وبنبدأ صفحة بيضا\n"
     "• /help — الرسالة دي\n"
     "• /id — يقولك الـ ID بتاعك على تليجرام\n"
+    "• /image — تكتب وصف وأنا أعمل الصورة\n"
+    "• /voice — تكتب كلام وأنا أقوله بصوت\n"
     "اكتبلي أي حاجة وخلاص."
 )
 
@@ -635,6 +647,103 @@ async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 # ------------------------------------------------------------------ التشغيل
 
 
+
+# ------------------------------------------------------- صور وصوت من Gemini
+
+GEMINI_MISSING = (
+    "عشان أعمل صور وصوت محتاجة مفتاح Gemini.\n"
+    "روح على aistudio.google.com/apikey، اعمل مفتاح، وحطه في Railway باسم GEMINI_API_KEY."
+)
+
+
+async def gemini_call(client: httpx.AsyncClient, payload: dict) -> dict:
+    headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
+    response = await client.post(GEMINI_URL, headers=headers, json=payload, timeout=180.0)
+    if response.status_code != 200:
+        detail = ""
+        try:
+            detail = (response.json().get("error") or {}).get("message") or ""
+        except Exception:
+            detail = (response.text or "")[:200]
+        raise RuntimeError(f"HTTP {response.status_code}: {detail}")
+    return response.json()
+
+
+async def cmd_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    if not user or not is_owner(user.id):
+        return
+    prompt = " ".join(context.args or []).strip()
+    if not prompt:
+        await message.reply_text("اكتب وصف الصورة بعد الأمر. مثال:\n/image قطة بتشرب شاي في مقهى مصري")
+        return
+    if not GEMINI_API_KEY:
+        await message.reply_text(GEMINI_MISSING)
+        return
+    await message.chat.send_action(ChatAction.UPLOAD_PHOTO)
+    try:
+        data = await gemini_call(
+            context.bot_data["http"],
+            {"model": GEMINI_IMAGE_MODEL, "input": prompt},
+        )
+        b64 = ((data.get("output_image") or {}).get("data")) or ""
+        if not b64:
+            await message.reply_text("مطلعتش بصورة 🙈 جرب وصف تاني.")
+            return
+        await message.reply_photo(photo=io.BytesIO(base64.b64decode(b64)))
+    except Exception as exc:
+        log.error("فشل توليد الصورة: %s", str(exc)[:200])
+        await message.reply_text(f"الصورة مش راضية تطلع 🙈\n{str(exc)[:200]}")
+
+
+async def cmd_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    if not user or not is_owner(user.id):
+        return
+    text = " ".join(context.args or []).strip()
+    if not text:
+        await message.reply_text("اكتب الكلام بعد الأمر. مثال:\n/voice صباح الخير يا علوشي")
+        return
+    if not GEMINI_API_KEY:
+        await message.reply_text(GEMINI_MISSING)
+        return
+    await message.chat.send_action(ChatAction.RECORD_VOICE)
+    try:
+        payload = {
+            "model": GEMINI_TTS_MODEL,
+            "input": [
+                {
+                    "type": "user_input",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": text,
+                            "annotations": [
+                                {"type": "speech_metadata", "style": "warm and natural"}
+                            ],
+                        }
+                    ],
+                }
+            ],
+            "response_format": {"type": "audio"},
+            "generation_config": {"speech_config": [{"voice": GEMINI_VOICE}]},
+        }
+        data = await gemini_call(context.bot_data["http"], payload)
+        b64 = ((data.get("output_audio") or {}).get("data")) or ""
+        if not b64:
+            await message.reply_text("مطلعتش بصوت 🙈 جرب تاني.")
+            return
+        await message.reply_audio(
+            audio=io.BytesIO(base64.b64decode(b64)),
+            filename="voice.wav",
+            title="صوت",
+        )
+    except Exception as exc:
+        log.error("فشل توليد الصوت: %s", str(exc)[:200])
+        await message.reply_text(f"الصوت مش راضي يطلع 🙈\n{str(exc)[:200]}")
+
 async def on_startup(app: Application) -> None:
     app.bot_data["http"] = httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=20.0))
     log.info("البوت شغال. الموديل: %s | بدائل: %s", OPENROUTER_MODEL, OPENROUTER_FALLBACKS or "مفيش")
@@ -659,6 +768,8 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("reset", cmd_reset))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("image", cmd_image))
+    app.add_handler(CommandHandler("voice", cmd_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(MessageHandler(~filters.TEXT & ~filters.COMMAND, handle_other))
     return app
