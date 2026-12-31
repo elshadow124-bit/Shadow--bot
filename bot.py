@@ -966,6 +966,18 @@ async def cmd_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await message.reply_text(GEMINI_MISSING)
         return
     await message.chat.send_action(ChatAction.RECORD_VOICE)
+    # الأول نرد على كلامه، وبعدين ننطق الرد نفسه — مش نقرا اللي هو كتبه
+    spoken = text
+    try:
+        messages = store.build_messages(user.id, display_name_of(update), text)
+        reply_text = await generate_reply(context.bot_data["http"], messages)
+        if reply_text:
+            store.append(user.id, "user", text)
+            store.append(user.id, "assistant", reply_text)
+            spoken = reply_text
+    except Exception as exc:
+        log.warning("مش قادرة أرد قبل الصوت: %s", str(exc)[:120])
+    spoken = re.sub(r"[*_#`>]+", "", spoken).strip()[:900] or text
     try:
         payload = {
             "model": GEMINI_TTS_MODEL,
@@ -975,7 +987,7 @@ async def cmd_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     "content": [
                         {
                             "type": "text",
-                            "text": text,
+                            "text": spoken,
                             "annotations": [
                                 {"type": "speech_metadata", "style": "warm and natural"}
                             ],
